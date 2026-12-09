@@ -108,6 +108,10 @@ double WatchProgressStore::resume_position(const std::string& video_id) {
 }
 
 float WatchProgressStore::watched_fraction(const StreamItem& item) {
+    // 1.1.0 saved places in live streams too; a broadcast on air has no "watched" part.
+    if (item.is_live) {
+        return 0.0f;
+    }
     const auto from_url = YouTubeResolver::extract_video_id(item.url);
     const std::string& video_id = from_url ? *from_url : item.id;
     if (video_id.empty()) {

@@ -2740,6 +2740,7 @@ private:
                 update_held_seek(force_redraw);
                 log_playback_health();
                 update_autoplay(running, force_redraw);
+                update_live_end(force_redraw);
                 update_sponsor_skip(force_redraw);
                 announce_subtitles(force_redraw);
                 take_chapters(force_redraw);
@@ -3258,8 +3259,9 @@ private:
     // bigger steps the longer it is held: 10 s steps, then 30 s, then 60 s (L/R: 60/180/360 s),
     // so the end of a long video is a few seconds away instead of dozens of presses.
     void update_held_seek(bool& force_redraw) {
-        if (touch_on_bar_) {
-            return;  // a finger drags the seek target; it seeks when lifted
+        if (touch_on_bar_ || active_is_live_) {
+            return;  // a finger drags the seek target; it seeks when lifted. A live stream has
+                     // no seeking (the press itself says so).
         }
         int direction = 0;
         bool shoulder = false;
@@ -3734,6 +3736,28 @@ private:
         queue_playback(*request);
         logf("player: autoplay start url=%s", request->url.c_str());
         running = false;
+    }
+
+    // A live stream reaches its end when the broadcast ends or its playlist can no longer be
+    // reloaded (the connection dropped); mpv then holds the last frame (keep-open). Say so, and
+    // let A open the stream again at the live edge (toggle_pause).
+    void update_live_end(bool& force_redraw) {
+        if (!active_is_live_ || live_stopped_ || !mpv_) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - live_check_at_ < std::chrono::milliseconds(250)) {
+            return;
+        }
+        live_check_at_ = now;
+        int eof = 0;
+        if (mpv_get_property(mpv_, "eof-reached", MPV_FORMAT_FLAG, &eof) < 0 || !eof) {
+            return;
+        }
+        live_stopped_ = true;
+        log_line("player: live stream stopped (eof)");
+        show_osd_message(newpipe::tr("player/osd/live_stopped"), 10 * 60 * 1000);
+        force_redraw = true;
     }
 
     void render_autoplay_panel(int width, int height) {
@@ -4398,6 +4422,14 @@ private:
         if (!mpv_) {
             return;
         }
+        if (live_stopped_) {
+            // Resolving again gives fresh playlists at the live edge (or the recording's error).
+            log_line("player: live stream reopen");
+            show_osd_message(newpipe::tr("player/osd/live_reopen"), 3000);
+            restart_requested_ = true;
+            force_redraw = true;
+            return;
+        }
 
         const char* command[] = {"cycle", "pause", nullptr};
         mpv_command(mpv_, command);
@@ -4935,6 +4967,8 @@ private:
     std::string fallback_external_audio_url_;
     bool active_use_ump_ = false;
     bool active_is_live_ = false;
+    bool live_stopped_ = false;  // the live stream hit its end (update_live_end)
+    std::chrono::steady_clock::time_point live_check_at_{};
     bool fallback_attempted_ = false;
     bool use_stream_bridge_ = false;
     bool file_loaded_ = false;

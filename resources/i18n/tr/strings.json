@@ -278,6 +278,8 @@
       "seek": "Atla {} / {}",
       "seek_unavailable": "Burada ileri-geri atlanamıyor",
       "seek_live": "Canlı yayında atlanamaz",
+      "live_stopped": "Canlı yayın durdu   Yeniden bağlanmak için A",
+      "live_reopen": "Canlı yayın yeniden açılıyor",
       "seek_buffer_limit": "{} kadarı yüklendi",
       "speed": "Hız {}x",
       "resumed": "Kaldığın yerden: {}   Başa dönmek için (-)",

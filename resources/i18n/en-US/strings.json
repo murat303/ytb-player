@@ -278,6 +278,8 @@
       "seek": "Seek {} / {}",
       "seek_unavailable": "Can't seek here",
       "seek_live": "No seeking in a live stream",
+      "live_stopped": "The live stream stopped   Reconnect: A",
+      "live_reopen": "Reopening the live stream",
       "seek_buffer_limit": "Buffered up to {}",
       "speed": "Speed {}x",
       "resumed": "Resumed at {}   Restart: (-)",

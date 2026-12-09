@@ -15,7 +15,7 @@ include(${BOREALIS_LIBRARY}/cmake/commonOption.cmake)
 include(${BOREALIS_LIBRARY}/cmake/toolchain.cmake)
 
 project(ytb_player
-    VERSION 1.1.0
+    VERSION 1.1.1
     LANGUAGES C CXX
 )
 

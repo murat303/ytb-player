@@ -9,6 +9,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nlohmann/json.hpp"
@@ -766,13 +767,98 @@ std::vector<CaptionTrack> extract_caption_tracks(const json& player_response) {
     return tracks;
 }
 
+// videoDetails.isLive is set only while the broadcast runs; isLiveContent stays true on its
+// recording, which plays as an ordinary video.
+bool is_live_now(const json& player_response) {
+    const json details = player_response.value("videoDetails", json::object());
+    const auto it = details.find("isLive");
+    return it != details.end() && it->is_boolean() && it->get<bool>();
+}
+
+// Downloads an HLS master and keeps the chosen variant (and its audio rendition) in playlist_body.
+std::optional<ResolvedPlayback> build_hls_playback(
+    HttpClient* client,
+    const std::string& manifest_url,
+    const std::string& video_id,
+    int requested_height,
+    const char* source,
+    std::string& error_message) {
+    const auto master_manifest = client->get(manifest_url);
+    if (!master_manifest.has_value() || master_manifest->empty()) {
+        error_message = std::string(source) + " HLS manifest download failed";
+        return std::nullopt;
+    }
+
+    const auto selected_playback = pick_preferred_hls_playback(
+        manifest_url, *master_manifest, requested_height);
+    if (!selected_playback.has_value()) {
+        error_message = std::to_string(requested_height) + "p HLS variant not found";
+        return std::nullopt;
+    }
+
+    ResolvedPlayback result;
+    result.stream_url = manifest_url;
+    result.playlist_body = selected_playback->master_playlist;
+    result.hls_master_url = manifest_url;
+    result.referer = "https://www.youtube.com/watch?v=" + video_id;
+    result.http_header_fields = kYoutubeOriginHeader;
+    result.hls_bitrate = selected_playback->bitrate;
+    result.loudness_lufs = selected_playback->loudness_lufs;
+    // The visionOS HLS master lists several audio renditions (incl. YouTube AI
+    // "dubbed-auto" tracks) with none marked DEFAULT, so mpv otherwise picks the
+    // dub or silence. Steer mpv to the original-language rendition via --alang.
+    result.audio_language = selected_playback->audio_language;
+    const int selected_height =
+        selected_playback->selected_height > 0 ? selected_playback->selected_height : requested_height;
+    result.quality_label = std::to_string(selected_height) + "p HLS";
+    logf("youtube: selected HLS variant video=%s height=%d bitrate=%d audio=%s client=%s",
+         video_id.c_str(),
+         selected_height,
+         result.hls_bitrate,
+         selected_playback->audio_url.empty() ? "none" : "yes",
+         source);
+    return result;
+}
+
+// A live stream plays from HLS only (its adaptive formats are per-segment URLs). ANDROID's master
+// first: its playlists hold the last 30 s of muxed segments (~8 KB). The visionOS ones hold the
+// whole DVR hour (~900 KB each, video and audio apart), and FFmpeg downloads both again for every
+// 5 s segment, which the Switch may not keep up with.
+std::optional<ResolvedPlayback> resolve_live_hls_playback(
+    HttpClient* client,
+    const std::string& video_id,
+    const std::string& android_manifest_url,
+    const std::string& visionos_manifest_url,
+    int preferred_height,
+    std::string& error_message) {
+    const std::pair<const char*, const std::string*> sources[] = {
+        {"ANDROID", &android_manifest_url},
+        {"visionOS", &visionos_manifest_url},
+    };
+    error_message = "YouTube live stream has no HLS manifest";
+    for (const auto& [source, manifest_url] : sources) {
+        if (manifest_url->empty()) {
+            continue;
+        }
+        if (auto result = build_hls_playback(client, *manifest_url, video_id, preferred_height, source, error_message)) {
+            result->is_live = true;
+            logf("youtube: live stream video=%s client=%s", video_id.c_str(), source);
+            return result;
+        }
+        logf("youtube: %s live HLS failed video=%s error=%s", source, video_id.c_str(), error_message.c_str());
+    }
+    return std::nullopt;
+}
+
+// A live stream comes back empty with its manifest in live_manifest_url, for
+// resolve_live_hls_playback.
 std::optional<ResolvedPlayback> resolve_visionos_hls_playback(
     HttpClient* client,
     const std::string& video_id,
     const std::string& visitor_data,
     int preferred_height,
-    std::string& error_message) {
-    const int requested_height = preferred_height;
+    std::string& error_message,
+    std::string& live_manifest_url) {
     const auto root = fetch_player_response(
         client,
         video_id,
@@ -805,42 +891,16 @@ std::optional<ResolvedPlayback> resolve_visionos_hls_playback(
         error_message = "visionOS HLS manifest unavailable";
         return std::nullopt;
     }
-    std::vector<CaptionTrack> captions = extract_caption_tracks(*root);
-
-    const auto master_manifest = client->get(hls_manifest_url);
-    if (!master_manifest.has_value() || master_manifest->empty()) {
-        error_message = "visionOS HLS manifest download failed";
+    if (is_live_now(*root)) {
+        live_manifest_url = hls_manifest_url;
+        error_message = "visionOS: live stream";
         return std::nullopt;
     }
 
-    const auto selected_playback = pick_preferred_hls_playback(
-        hls_manifest_url, *master_manifest, requested_height);
-    if (!selected_playback.has_value()) {
-        error_message = std::to_string(requested_height) + "p HLS variant not found";
-        return std::nullopt;
+    auto result = build_hls_playback(client, hls_manifest_url, video_id, preferred_height, "visionOS", error_message);
+    if (result.has_value()) {
+        result->captions = extract_caption_tracks(*root);
     }
-
-    ResolvedPlayback result;
-    result.stream_url = hls_manifest_url;
-    result.playlist_body = selected_playback->master_playlist;
-    result.hls_master_url = hls_manifest_url;
-    result.referer = "https://www.youtube.com/watch?v=" + video_id;
-    result.http_header_fields = kYoutubeOriginHeader;
-    result.hls_bitrate = selected_playback->bitrate;
-    result.loudness_lufs = selected_playback->loudness_lufs;
-    result.captions = std::move(captions);
-    // The visionOS HLS master lists several audio renditions (incl. YouTube AI
-    // "dubbed-auto" tracks) with none marked DEFAULT, so mpv otherwise picks the
-    // dub or silence. Steer mpv to the original-language rendition via --alang.
-    result.audio_language = selected_playback->audio_language;
-    const int selected_height =
-        selected_playback->selected_height > 0 ? selected_playback->selected_height : requested_height;
-    result.quality_label = std::to_string(selected_height) + "p HLS";
-    logf("youtube: selected HLS variant video=%s height=%d bitrate=%d audio=%s",
-         video_id.c_str(),
-         selected_height,
-         result.hls_bitrate,
-         selected_playback->audio_url.empty() ? "none" : "yes");
     return result;
 }
 
@@ -935,6 +995,7 @@ std::optional<ResolvedPlayback> YouTubeResolver::resolve_internal(
     std::string visitor_error;
     std::string vision_error;
     std::string visitor_data;
+    std::string live_manifest_url;  // visionOS master of a live stream
     if (allow_adaptive) {
         report_status(on_status, "RESOLVING YOUTUBE STREAM", "REQUESTING HLS STREAM");
         // One transient failure used to drop straight to a throttled full-file download,
@@ -950,14 +1011,19 @@ std::optional<ResolvedPlayback> YouTubeResolver::resolve_internal(
                 continue;
             }
             if (auto vision_playback = resolve_visionos_hls_playback(
-                    client_, *video_id, visitor_data, preferred_height, vision_error)) {
+                    client_, *video_id, visitor_data, preferred_height, vision_error, live_manifest_url)) {
                 return vision_playback;
             }
+            if (!live_manifest_url.empty()) {
+                break;
+            }
         }
-        logf("youtube: visionOS %dp HLS unavailable video=%s error=%s",
-             preferred_height,
-             video_id->c_str(),
-             visitor_data.empty() ? visitor_error.c_str() : vision_error.c_str());
+        if (live_manifest_url.empty()) {
+            logf("youtube: visionOS %dp HLS unavailable video=%s error=%s",
+                 preferred_height,
+                 video_id->c_str(),
+                 visitor_data.empty() ? visitor_error.c_str() : vision_error.c_str());
+        }
     }
 
     const auto root = fetch_player_response(
@@ -972,11 +1038,22 @@ std::optional<ResolvedPlayback> YouTubeResolver::resolve_internal(
         },
         android_player_headers(),
         error_message);
-    if (!root.has_value()) {
+    // A live stream whose ANDROID response failed still has the visionOS master.
+    if (!root.has_value() && live_manifest_url.empty()) {
         return std::nullopt;
     }
 
-    const json streaming = root->value("streamingData", json::object());
+    const json streaming = root.has_value() ? root->value("streamingData", json::object()) : json::object();
+    if (!live_manifest_url.empty() || is_live_now(*root)) {
+        return resolve_live_hls_playback(
+            client_,
+            *video_id,
+            get_string(streaming, "hlsManifestUrl"),
+            live_manifest_url,
+            preferred_height,
+            error_message);
+    }
+
     report_status(on_status, "RESOLVING YOUTUBE STREAM", "SELECTING PLAYABLE FORMAT");
     const auto progressive_playback = build_progressive_playback(
         pick_preferred_format(streaming.value("formats", json::array()), preferred_height),

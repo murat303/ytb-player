@@ -555,11 +555,14 @@ bool is_live_renderer(const json& renderer) {
 
             std::string label;
             if (badge.contains("metadataBadgeRenderer")) {
-                label = get_string(badge.at("metadataBadgeRenderer"), "label");
+                label = get_string(badge.at("metadataBadgeRenderer"), "style") == "BADGE_STYLE_TYPE_LIVE_NOW"
+                    ? "LIVE"
+                    : get_string(badge.at("metadataBadgeRenderer"), "label");
             } else if (badge.contains("thumbnailOverlayTimeStatusRenderer")) {
-                label = get_text(badge.at("thumbnailOverlayTimeStatusRenderer").value("text", json::object()));
-                if (label.empty()) {
-                    label = get_string(badge.at("thumbnailOverlayTimeStatusRenderer"), "style");
+                // The style is "LIVE" in every language; the text is translated ("CANLI").
+                label = get_string(badge.at("thumbnailOverlayTimeStatusRenderer"), "style");
+                if (label != "LIVE") {
+                    label = get_text(badge.at("thumbnailOverlayTimeStatusRenderer").value("text", json::object()));
                 }
             } else if (badge.contains("badgeRenderer")) {
                 label = get_string(badge.at("badgeRenderer"), "label");
@@ -2118,7 +2121,9 @@ std::optional<StreamDetail> YouTubeCatalogService::fetch_stream_detail_from_play
         }
         detail.item.published_text = relative_time_text(detail.item.published_text);
     }
-    detail.item.is_live = video_details.value("isLiveContent", detail.item.is_live);
+    // isLive only while it is on air; isLiveContent stays true on the recording of a past one.
+    detail.item.is_live = video_details.contains("isLive") && video_details.at("isLive").is_boolean()
+        && video_details.at("isLive").get<bool>();
 
     if (detail.description.empty()) {
         detail.description = get_string(video_details, "shortDescription");

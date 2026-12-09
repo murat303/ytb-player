@@ -278,6 +278,8 @@
       "seek": "이동 {} / {}",
       "seek_unavailable": "이동 불가",
       "seek_live": "라이브는 이동 불가",
+      "live_stopped": "라이브가 멈춤   다시 연결: A",
+      "live_reopen": "라이브 다시 여는 중",
       "seek_buffer_limit": "{} 까지 받음",
       "speed": "속도 {}X",
       "resumed": "이어서 재생 {}  처음부터: (-)",
